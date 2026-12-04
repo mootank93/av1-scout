@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "av1-scout"
+version = "0.5.0"
+description = "Scan a media library for non-AV1 video and queue size-limited batches for HandBrake"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+authors = [{name = "mootank93"}]
+keywords = ["av1", "handbrake", "ffprobe", "media", "transcoding", "pyside6"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Video :: Conversion",
+    "Environment :: X11 Applications :: Qt",
+]
+dependencies = []
+
+[project.optional-dependencies]
+gui = ["PySide6"]
+dev = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/mootank93/av1-scout"
+
+[project.scripts]
+av1-scout = "av1_scout.__main__:main"
+av1-scout-gui = "av1_scout.gui:main"
+
+[tool.setuptools]
+packages = ["av1_scout"]
+
+[tool.setuptools.package-data]
+av1_scout = ["assets/*.svg"]

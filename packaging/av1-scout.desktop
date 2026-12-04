@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AV1 Scout
+GenericName=Media codec scanner
+Comment=Find non-AV1 video and queue it for HandBrake
+Exec=av1-scout-gui
+Icon=av1-scout
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=av1;handbrake;transcode;codec;video;
+StartupWMClass=av1-scout
