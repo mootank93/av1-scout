@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import time
 from dataclasses import dataclass
 
 from PySide6.QtCore import QProcess, QStandardPaths, QStorageInfo, Qt, QTimer, Signal
@@ -14,7 +15,8 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDia
                                QPushButton, QRadioButton, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
-from .handbrake import CONTAINERS, Preset, all_presets, build_command, parse_progress
+from .handbrake import (CONTAINERS, POLL_SECONDS, STALL_TIMEOUT, Preset, StallDetector, all_presets,
+                        build_command, new_log_path, parse_progress, prune_logs, read_cpu_ticks)
 from .scanner import MediaFile, human_size, pretty_codec, probe
 
 PSEUDO_FS = {"tmpfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2", "overlay", "squashfs", "efivarfs",
@@ -198,6 +200,7 @@ class Job:
     percent: float = 0.0
     eta: int | None = None
     note: str = ""
+    log_path: str = ""
 
 
 def fmt_eta(s: int | None) -> str:
@@ -221,6 +224,13 @@ class QueueWindow(QWidget):
         self.proc: QProcess | None = None
         self.current: Job | None = None
         self.running = self.stop_after = self.cancelling = self._allow_close = False
+        self.stalled = False
+        self.detector: StallDetector | None = None
+        self.output_seen = False
+        self.log_file = None
+        self.watchdog = QTimer(self)
+        self.watchdog.setInterval(POLL_SECONDS * 1000)
+        self.watchdog.timeout.connect(self.check_stall)
 
         self.overall = QLabel("Queue is empty.")
         self.overall.setStyleSheet("font-size: 15px; padding: 4px 2px;")
@@ -294,7 +304,7 @@ class QueueWindow(QWidget):
                 it = QTableWidgetItem()
                 self.table.setItem(i, c, it)
             it.setText(text)
-            it.setToolTip(f"{j.src}\n→ {j.dst}" if c == 0 else "")
+            it.setToolTip(f"{j.src}\n→ {j.dst}" if c == 0 else (f"Log: {j.log_path}" if c == 3 and j.log_path else ""))
             if c == 1:
                 it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             if c == 2 and j.status in self.COLORS:
@@ -392,8 +402,11 @@ class QueueWindow(QWidget):
     def launch(self, job: Job, i: int) -> None:
         cmd = build_command(self.cli, job.src, job.dst + ".part", job.preset, job.container, job.presets_file)
         job.status, job.percent, job.eta, job.note = "Encoding", 0.0, None, ""
-        self.current, self.cancelling = job, False
+        self.current, self.cancelling, self.stalled = job, False, False
         self.log.appendPlainText(f"\n=== {os.path.basename(job.src)} ===")
+        self.open_log(job, cmd)
+        self.detector, self.output_seen = StallDetector(time.monotonic()), False
+        self.watchdog.start()
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.MergedChannels)
         self.proc.readyReadStandardOutput.connect(self.on_output)
@@ -402,7 +415,55 @@ class QueueWindow(QWidget):
         self.proc.start(cmd[0], cmd[1:])
         self.refresh_row(i)
 
+    # ---- logging and the stall watchdog ----------------------------------------------
+    def open_log(self, job: Job, cmd: list[str]) -> None:
+        self.close_log()
+        try:
+            path = new_log_path(job.src)
+            self.log_file = open(path, "w", encoding="utf-8")
+            job.log_path = str(path)
+            self.log_file.write("$ " + " ".join(cmd) + "\n")
+            self.log_file.flush()
+            prune_logs()
+        except OSError:
+            self.log_file = None
+
+    def write_log(self, text: str) -> None:
+        if self.log_file:
+            try:
+                self.log_file.write(text + "\n")
+                self.log_file.flush()
+            except OSError:
+                self.close_log()
+
+    def close_log(self) -> None:
+        if self.log_file:
+            try:
+                self.log_file.close()
+            except OSError:
+                pass
+            self.log_file = None
+
+    def check_stall(self) -> None:
+        job, proc = self.current, self.proc
+        if not (job and proc and self.detector) or proc.state() != QProcess.Running or self.cancelling:
+            return
+        try:
+            size = os.path.getsize(job.dst + ".part")
+        except OSError:
+            size = None
+        seen, self.output_seen = self.output_seen, False
+        if self.detector.poll(time.monotonic(), seen, read_cpu_ticks(int(proc.processId())), size):
+            self.stalled = True
+            self.watchdog.stop()
+            msg = (f"[watchdog] no output, no CPU use and no file growth for {STALL_TIMEOUT // 60} min "
+                   f"at {job.percent:.1f}% - HandBrake is frozen, killing it")
+            self.log.appendPlainText(msg)
+            self.write_log(msg)
+            proc.kill()
+
     def on_output(self) -> None:
+        self.output_seen = True
         data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
         info = parse_progress(data)
         if info and self.current:
@@ -412,6 +473,7 @@ class QueueWindow(QWidget):
         for line in re.split(r"[\r\n]+", data):
             if line.strip() and "Encoding: task" not in line:
                 self.log.appendPlainText(line.rstrip())
+                self.write_log(line.rstrip())
 
     def on_error(self, err) -> None:
         if err == QProcess.FailedToStart and self.current:
@@ -422,7 +484,10 @@ class QueueWindow(QWidget):
         if not job:
             return
         part = job.dst + ".part"
-        if self.cancelling:
+        if self.stalled:
+            self.finish("Failed", f"froze at {job.percent:.0f}% - killed after {STALL_TIMEOUT // 60} min "
+                                  f"of silence (retry later; log saved)")
+        elif self.cancelling:
             self.finish("Cancelled", "cancelled by you")
         elif code == 0 and os.path.exists(part):
             try:
@@ -439,6 +504,9 @@ class QueueWindow(QWidget):
 
     def finish(self, status: str, note: str) -> None:
         job, self.current = self.current, None
+        self.watchdog.stop()
+        self.write_log(f"[scout] {status}: {note}")
+        self.close_log()
         if job:
             job.status, job.note, job.percent, job.eta = status, note, 100.0 if status == "Done" else 0.0, None
             if status != "Done":
@@ -451,6 +519,8 @@ class QueueWindow(QWidget):
 
     def shutdown(self) -> None:
         self.running, self.cancelling, self._allow_close = False, True, True
+        self.watchdog.stop()
+        self.close_log()
         if self.proc and self.proc.state() != QProcess.NotRunning:
             self.proc.kill()
             self.proc.waitForFinished(3000)

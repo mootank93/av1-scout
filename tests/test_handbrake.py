@@ -1,7 +1,7 @@
 import json
 
-from av1_scout.handbrake import (build_command, custom_presets, output_path, parse_progress,
-                                 unique_output)
+from av1_scout.handbrake import (MIN_CPU_TICKS, StallDetector, build_command, custom_presets, new_log_path,
+                                 output_path, parse_cpu_ticks, parse_progress, unique_output)
 
 
 def test_parse_progress_full_line():
@@ -59,3 +59,36 @@ def test_custom_presets_bad_file(tmp_path):
     f.write_text("not json")
     assert custom_presets(str(f)) == []
     assert custom_presets(str(tmp_path / "missing.json")) == []
+
+
+def test_parse_cpu_ticks_handles_spaces_in_command_name():
+    stat = "29096 (Handbrake CLI) S 1 2 3 4 5 6 7 8 9 10 111 222 0 0 20 0 188 0 1"
+    assert parse_cpu_ticks(stat) == 333
+
+
+def test_parse_cpu_ticks_garbage():
+    assert parse_cpu_ticks("nonsense") is None
+
+
+def test_stall_detector_flags_a_silent_idle_job():
+    d = StallDetector(now=0, timeout=300)
+    assert not d.poll(5, output=True, ticks=100, size=1000)
+    for t in range(10, 300, 5):                      # idle: same ticks, same size, no output
+        assert not d.poll(t, ticks=100, size=1000)
+    assert d.poll(310, ticks=100, size=1000)
+
+
+def test_stall_detector_any_sign_of_life_resets_the_clock():
+    d = StallDetector(now=0, timeout=300)
+    d.poll(1, ticks=0, size=0)
+    assert not d.poll(250, output=True, ticks=0, size=0)            # output
+    assert not d.poll(500, ticks=MIN_CPU_TICKS, size=0)             # cpu
+    assert not d.poll(700, ticks=MIN_CPU_TICKS, size=4096)          # file grew
+    assert d.poll(1000, ticks=MIN_CPU_TICKS, size=4096)
+
+
+def test_new_log_path_is_filesystem_safe(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    p = new_log_path("/x/06. Abridge: Boulder Holder?.mp4")
+    assert p.parent == tmp_path / "av1-scout" / "logs" and p.name.endswith(".log") and "/" not in p.name[1:]
+    assert p.name.endswith("06._Abridge_Boulder_Holder_.log")

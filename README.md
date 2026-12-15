@@ -85,6 +85,8 @@ python3 -m av1_scout /path        # command-line scan, no Qt needed
 4. Press **Add checked to HandBrake queue…**, choose preset, container and destination, and confirm.
 5. In the queue window press **Start queue**. You can stop after the current file, cancel the current file,
    retry failures, or remove items.
+   If HandBrake freezes (no output, no CPU use and no file growth for 5 minutes) Scout kills that job, marks it
+   failed and moves on. Every file's full HandBrake log is saved in `~/.local/share/av1-scout/logs/`.
 
 Command-line scan (no Qt needed):
 
