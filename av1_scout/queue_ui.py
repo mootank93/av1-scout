@@ -463,17 +463,20 @@ class QueueWindow(QWidget):
             proc.kill()
 
     def on_output(self) -> None:
-        self.output_seen = True
         data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
         info = parse_progress(data)
+        lines = [ln for ln in re.split(r"[\r\n]+", data) if ln.strip() and "Encoding: task" not in ln]
+        # HandBrakeCLI keeps repeating its progress line even when frozen, so that alone isn't a sign
+        # of life: only real log lines or a progress percentage that actually moved count.
+        if lines or (info and self.current and info[0] != self.current.percent):
+            self.output_seen = True
         if info and self.current:
             self.current.percent, fps, self.current.eta = info
             self.current.note = f"{fps:.0f} fps average" if fps else ""
             self.refresh_row(self.jobs.index(self.current))
-        for line in re.split(r"[\r\n]+", data):
-            if line.strip() and "Encoding: task" not in line:
-                self.log.appendPlainText(line.rstrip())
-                self.write_log(line.rstrip())
+        for line in lines:
+            self.log.appendPlainText(line.rstrip())
+            self.write_log(line.rstrip())
 
     def on_error(self, err) -> None:
         if err == QProcess.FailedToStart and self.current:
